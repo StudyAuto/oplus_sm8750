@@ -24,11 +24,12 @@ env:
   SPOOF_BUILD_USER: 'kleaf'
   SPOOF_BUILD_HOST: 'build-host'
   SPOOF_BUILD_TIMESTAMP: 'Wed Apr  8 15:08:30 UTC 2026'
-  # BakaSU 版本固定：上游 main 分支自 48fa4bb7(2026-10-10, "kernel: suspend susfs build")
-  # 起在 kernel/tools/susfs_compat.mk 末尾无条件 $(error)，只要 CONFIG_KSU_SUSFS=y 就必然
-  # 编译失败（"Please wait susfs update."）。v4.2.0-rc3 是最后一个未加该拦截的版本，
-  # 且其 SUSFS 内联钩子检查与本仓库使用的 susfs4oki(oki-android15-6.6) 补丁完全对应。
-  BAKASU_REF: 'v4.2.0-rc3'
+  # BakaSU 版本固定：上游 main 最新提交（2026-12-27, #737）。
+  # 上游曾在 48fa4bb7(2026-10-10) 无条件 $(error) 阻断 SUSFS 编译，后于
+  # 0799a678(2026-10-29, "sync with latest susfs") 恢复；该提交的
+  # inline_hook_check.mk 要求 8 个 ksu_handle_* 钩子（新增 ksu_handle_vfs_fstat），
+  # 与 susfs4oki(oki-android15-6.6, SUSFS v2.4.0) 补丁逐一对应。
+  BAKASU_REF: '177b01445693d697d8d0bfb03b9a07debbdd9053'
 
 on:
   workflow_dispatch:
@@ -281,9 +282,16 @@ jobs:
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
           elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
-            echo "正在配置BakaSU（固定到 ${{ env.BAKASU_REF }}；main 分支自 48fa4bb7 起阻断 susfs 编译）..."
-            curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/tags/${{ env.BAKASU_REF }}/kernel/setup.sh" | bash -s "${{ env.BAKASU_REF }}"
-            # setup.sh 全量克隆仓库后按参数 checkout 指定 tag；不要在此追加 --depth 拉取，
+            echo "正在配置BakaSU（固定到 ${{ env.BAKASU_REF }}；上游 main 最新）..."
+            # 按提交取 setup.sh：旧 tag 已被上游删除，按 tag 取会 404；
+            # -f 让 HTTP 错误直接失败，否则错误页 "404: Not Found" 会被喂给 bash（exit 127）
+            curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ env.BAKASU_REF }}/kernel/setup.sh" | bash -s "${{ env.BAKASU_REF }}"
+            # setup.sh 的 git checkout 失败时只打印提示并留在 main，这里断言实际检出的提交
+            if [[ "$(git -C ./KernelSU rev-parse HEAD)" != "${{ env.BAKASU_REF }}" ]]; then
+              echo "::error::BakaSU 未检出到固定提交 ${{ env.BAKASU_REF }}，实际为 $(git -C ./KernelSU rev-parse HEAD)"
+              exit 1
+            fi
+            # setup.sh 全量克隆仓库后按参数 checkout 指定提交；不要在此追加 --depth 拉取，
             # 否则仓库变浅，后续 git rev-list --count HEAD 得到的版本号会失真
             echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@cctv18"' >> ./common/arch/arm64/configs/gki_defconfig
             cd ./KernelSU
@@ -326,11 +334,11 @@ jobs:
           if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
             echo "正在添加susfs补丁..."
             if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" ]]; then
-              # SukiSU builtin 分支与上游 simonpunk 的 susfs4ksu 同步，
-              # 其 kernel/Kbuild 依赖 ksu_install_su_fd / ksu_selinux_hide_running 等
-              # 最新钩子，只有上游补丁与之匹配（susfs4oki 是给 BakaSU 用的旧快照）
+              # SukiSU builtin 分支与上游 simonpunk 的 susfs4ksu 同步，使用上游补丁
               git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu -b gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
             else
+              # BakaSU 等分支使用 susfs4oki：其 OKI 源码树适配分支，同为 SUSFS v2.4.0，
+              # 钩子集与最新 BakaSU 的 inline_hook_check 一致（含 ksu_handle_vfs_fstat）
               git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
             fi
             wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
@@ -435,15 +443,8 @@ jobs:
           echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> ./common/arch/arm64/configs/gki_defconfig
-          # 以下 5 项只存在于 BakaSU 的 Kconfig，写入 SukiSU builtin 会被 Kconfig
-          # 静默忽略并产生 "unknown symbol" 警告，故按分支区分
-          if [[ ${{ github.event.inputs.ksu_type }} != "sukisu" ]]; then
-            echo "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-            echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-            echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-            echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-            echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          fi
+          # SUSFS v2.4.0 / BakaSU v1.0.0 新增项（Kconfig 默认 y），显式写出与其余 SUSFS 项一致
+          echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y" >> ./common/arch/arm64/configs/gki_defconfig
           
       - name: 添加 KSU & 其他配置项
         run: |
@@ -466,11 +467,11 @@ jobs:
           echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> ./common/arch/arm64/configs/gki_defconfig
           #禁用 defconfig 检查
           sed -i 's/check_defconfig//' ./common/build.config.gki
-          # SukiSU builtin 的 kernel/Makefile 只有在 usr/include/linux/unistd.h 存在时
-          # 才会把 preinit/*.o 编入（见 kernel/Makefile:25 的 wildcard 判断）；
-          # 该头文件由 CONFIG_HEADERS_INSTALL 控制。关掉会出现链接期
-          # undefined symbol: ksu_setup_preinit_file。
-          if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" ]]; then
+          # SukiSU builtin 与最新版 BakaSU 都会构建 preinit runner，编译期依赖
+          # usr/include/linux/unistd.h（见 kernel/tools/code_generation/preinit_runner）；
+          # 该头文件由 CONFIG_HEADERS_INSTALL 控制：SukiSU 关掉会链接期缺符号，
+          # BakaSU 会嵌套调用 headers_install 甚至退化为 preinit disabled。
+          if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" || ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
             echo "CONFIG_HEADERS_INSTALL=y" >> ./common/arch/arm64/configs/gki_defconfig
           else
             #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
@@ -818,6 +819,8 @@ jobs:
           if [[ ${{ github.event.inputs.kpm_enable }} == 'true' ]]; then
             # sukisu 走 kpimg 内置注入，管理器（SukiSU Ultra）自带 KPM 管理页；
             # 再装 KPatch-Next 外挂模块会与之冲突（两套 KPM 加载器）
+            # 最新 BakaSU 已上游移除内置 KPM（Natives.kt 34944: Drop KPM support），
+            # 因此 BakaSU 等非 sukisu 分支统一走 KPatch-Next 外挂模块
             if [[ ${{ github.event.inputs.ksu_type }} != "sukisu" ]]; then
               wget https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip
             fi

@@ -225,7 +225,7 @@ strings -a Image | grep -m1 "sukisu_kpm_version"           # KPM 桩符号
 
 按发现顺序排列，每条含根因与验证方式。
 
-### 4.1 BakaSU 上游阻断 SUSFS 构建
+### 4.1 BakaSU 上游阻断 SUSFS 构建（已恢复）
 
 **现象**
 
@@ -237,11 +237,27 @@ susfs_compat.mk:20: *** Please wait susfs update.  Stop.
 给 `kernel/tools/susfs_compat.mk` 末尾加了**无条件** `$(error)`。该文件由
 `kernel/Kbuild` 的 `CONFIG_KSU_SUSFS` 分支无条件 include，所以只要开 SUSFS 必失败。
 
-**处理**：`bakasu` 分支固定到 `BAKASU_REF=v4.2.0-rc3`——最后一个未加拦截的版本，
-且其 `inline_hook_check.mk` 要求的 7 个 `ksu_handle_*` 钩子与 `susfs4oki`
-补丁逐一对应。
+**历史处理**：曾把 `bakasu` 分支固定到 `BAKASU_REF=5b76b884`（`48fa4bb7` 的父提交）
+——最后一个未加拦截的版本。该状态原以 tag `v4.2.0-rc3` 发布，上游后来删除了旧 tag
+（2026-12-20 提交 "kernel: set fallback version to v1.0.0" 注明 v4.2.0 is gone，
+仓库只剩 v1.0.0）。按 tag 取 `setup.sh` 会返回 404，`curl ... | bash` 把
+`404: Not Found` 当命令执行，报 `404:: command not found`（exit 127）。
+因此改为按提交锁定，并在 workflow 里对 `setup.sh` 加 `curl -f`、对检出结果做断言。
 
-> 注：最终路线改用 SukiSU builtin（§4.6），`bakasu` 仅作备选保留。
+**当前处理**：上游已在 `0799a678`（2026-10-29, "kernel, ksud, manager: sync with
+latest susfs"）恢复 SUSFS 支持（SUSFS v2.4.0），`BAKASU_REF` 改为固定到最新
+`main` 提交 `177b0144`（2026-12-27）。随最新版 BakaSU 同步的兼容项：
+
+- `inline_hook_check.mk` 要求 8 个 `ksu_handle_*` 钩子（新增 `ksu_handle_vfs_fstat`），
+  由 `susfs4oki`（`oki-android15-6.6`，v2.4.0）补丁提供
+- 新增 preinit runner，编译期依赖 UAPI 头文件，需与 SukiSU builtin 一样开启
+  `CONFIG_HEADERS_INSTALL=y`
+- 移除 BakaSU Kconfig 中不存在的 5 个 SUSFS 选项（`HAS_MAGIC_MOUNT` /
+  `AUTO_ADD_SUS_*` / `TRY_UMOUNT`），并显式开启新增的
+  `CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y`
+
+> 注：workflow 默认分支仍为 BakaSU；SukiSU builtin 保留且是唯一带内置 KPM 管理页的分支
+> （§4.6）。最新 BakaSU 上游已移除 KPM，需要 KPM 时选 SukiSU 或外挂 KPatch-Next。
 
 ### 4.2 lz4 补丁 100% 静默失效
 
@@ -314,7 +330,8 @@ run: |
 
 ### 4.6 管理器没有 KPM 界面
 
-**现象**：BakaSU `v4.2.0-rc3` 的管理器里找不到 KPM 管理。
+**现象**：BakaSU 的管理器里找不到 KPM 管理（`v4.2.0-rc3` 实测；最新 v1.0.0 上游也已明确移除，
+`manager/common/.../Natives.kt` 标注 `34944: Drop KPM support`，内核 Kconfig/Kbuild 中无 KPM 符号）。
 
 **证据**：
 
@@ -330,16 +347,18 @@ BakaSU）。
 
 配套改动：
 
-- **SUSFS 补丁源**改用上游 `simonpunk/susfs4ksu`（`gki-android15-6.6`）。
-  builtin 的 `kernel/Kbuild` 依赖 `ksu_install_su_fd` / `ksu_selinux_hide_running`
-  等最新钩子，`susfs4oki` 是给 BakaSU 的旧快照，钩子集不匹配。
-  已逐符号核对：上游补丁的 11 个 `ksu_*` 钩子在 builtin 中全部存在。
-- **`CONFIG_HEADERS_INSTALL=y`**：builtin 的 `kernel/Makefile:25` 用 wildcard
-  判断 `usr/include/linux/unistd.h` 是否存在来决定是否编译 `preinit/*.o`，
-  关掉会链接期 `undefined symbol: ksu_setup_preinit_file`。
+- **SUSFS 补丁源按分支区分**：`sukisu` 用上游 `simonpunk/susfs4ksu`
+  （`gki-android15-6.6`，builtin 依赖 `ksu_install_su_fd` / `ksu_selinux_hide_running`
+  等最新钩子）；`bakasu` 等分支用 OKI 源码树适配的 `susfs4oki`
+  （`oki-android15-6.6`，同为 SUSFS v2.4.0，8 个 `ksu_handle_*` 钩子与最新 BakaSU
+  `inline_hook_check.mk` 一致）。
+- **`CONFIG_HEADERS_INSTALL=y`**：SukiSU builtin 与最新 BakaSU 都有 preinit runner，
+  编译期依赖 `usr/include/linux/unistd.h`；关掉时 builtin 链接期缺
+  `ksu_setup_preinit_file`，BakaSU 会触发嵌套 `headers_install` 或退化为 preinit disabled。
 - **`CONFIG_KPM=y`**：builtin 的 `CONFIG_KPM` 默认 `n`。
-- **SUSFS 配置项按分支区分**：`HAS_MAGIC_MOUNT` / `AUTO_ADD_SUS_*` /
-  `TRY_UMOUNT` 这 5 项只存在于 BakaSU 的 Kconfig，写入 builtin 会被静默忽略。
+- **SUSFS 配置项**：原先额外写入的 `HAS_MAGIC_MOUNT` / `AUTO_ADD_SUS_*` /
+  `TRY_UMOUNT` 这 5 项在 BakaSU 与 builtin 的 Kconfig 中均不存在，已移除；
+  `CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y` 为 SUSFS v2.4.0 新增项。
 
 ### 4.7 kpimg 来源错误导致 KPM 名存实亡
 
@@ -525,7 +544,8 @@ local/builder_*.sh                        上游本地脚本（未改造）
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `Please wait susfs update.` | BakaSU main 无条件 `$(error)` | 用 `sukisu` 分支，或锁 `v4.2.0-rc3` |
+| `Please wait susfs update.` | BakaSU main 曾无条件 `$(error)`（已恢复） | 锁最新 main 提交，见 §4.1 |
+| `404:: command not found` | 按 tag 取 setup.sh 得到 404 错误页 | 改按提交取，并加 `curl -f` |
 | 构建成功但没 lz4 | `git apply` 原子回滚 + `|| true` | 已修，见 §4.2 |
 | 只打印 rej 就 exit 1 | grep 返回 1 + `set -e` | `grep ... \|\| true` |
 | YAML `ScannerError` | heredoc 终止符顶格 | base64 传脚本 |
